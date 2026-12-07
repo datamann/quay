@@ -1,0 +1,85 @@
+# Dokploy: Git source, repository root as build context, this Compose path.
+services:
+  quay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: final
+    restart: unless-stopped
+    entrypoint:
+      - dumb-init
+      - --
+      - python3
+      - /quay-registry/deploy/dokploy/entrypoint.py
+    command: [registry]
+    environment:
+      QUAY_VERSION: v3.16.8-dokploy
+      QUAY_HOSTNAME: ${QUAY_HOSTNAME:?Set the registry hostname without https://}
+      QUAY_ADMIN_USER: ${QUAY_ADMIN_USER:-quayadmin}
+      QUAY_SECRET_KEY: ${QUAY_SECRET_KEY:?Set a permanent random secret}
+      QUAY_DATABASE_SECRET_KEY: ${QUAY_DATABASE_SECRET_KEY:?Set a permanent random secret}
+      QUAY_DB_PASSWORD: ${QUAY_DB_PASSWORD:?Set the database password}
+      QUAY_USER_INITIALIZE: ${QUAY_USER_INITIALIZE:-false}
+    expose:
+      - "8080"
+    volumes:
+      - quay-config:/conf/stack
+      - quay-storage:/datastorage
+    depends_on:
+      quay-db-init:
+        condition: service_completed_successfully
+      quay-redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --max-time, "10", "http://localhost:8080/health/endtoend"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 180s
+
+  quay-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: quay
+      POSTGRES_DB: quay
+      POSTGRES_PASSWORD: ${QUAY_DB_PASSWORD:?Set the database password}
+    volumes:
+      - quay-db:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U quay -d quay"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Runs against both new and existing databases before Quay's migrations.
+  quay-db-init:
+    image: postgres:16
+    restart: "no"
+    environment:
+      PGHOST: quay-db
+      PGUSER: quay
+      PGDATABASE: quay
+      PGPASSWORD: ${QUAY_DB_PASSWORD:?Set the database password}
+    command: [psql, --no-password, --set, ON_ERROR_STOP=1, --command, "CREATE EXTENSION IF NOT EXISTS pg_trgm;"]
+    depends_on:
+      quay-db:
+        condition: service_healthy
+
+  quay-redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - quay-redis:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  quay-config:
+  quay-storage:
+  quay-db:
+  quay-redis:

@@ -35,3 +35,6 @@ node_modules
 **/node_modules
 .local
 **/testdata
+
+# Dokploy deployment secrets
+/deploy/dokploy/.env
