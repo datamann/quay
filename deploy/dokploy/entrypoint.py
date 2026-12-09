@@ -1,12 +1,55 @@
 """Generate the testing configuration from Dokploy's environment, then start Quay."""
 
+import base64
 import json
 import os
 import re
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+
+
+def scanner_config(env):
+    """Read opt-in Clair settings without exposing credentials in validation errors."""
+    config = {}
+    for name in ("FEATURE_SECURITY_SCANNER", "FEATURE_SECURITY_NOTIFICATIONS"):
+        value = env.get(name, "false")
+        if value not in ("true", "false"):
+            raise ValueError(f"{name} must be true or false")
+        config[name] = value == "true"
+    if not config["FEATURE_SECURITY_SCANNER"]:
+        if config["FEATURE_SECURITY_NOTIFICATIONS"]:
+            raise ValueError("Security notifications require security scanning")
+        return config
+
+    endpoint = env.get("SECURITY_SCANNER_V4_ENDPOINT", "")
+    try:
+        parsed = urlsplit(endpoint)
+        valid_endpoint = (
+            parsed.scheme in ("http", "https")
+            and parsed.hostname
+            and (parsed.port is None or parsed.port > 0)
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.path in ("", "/")
+            and not parsed.query
+            and not parsed.fragment
+            and not any(character.isspace() for character in endpoint)
+        )
+    except ValueError:
+        valid_endpoint = False
+    if not valid_endpoint:
+        raise ValueError("SECURITY_SCANNER_V4_ENDPOINT must be an HTTP(S) API base URL")
+    psk = env.get("SECURITY_SCANNER_V4_PSK", "")
+    try:
+        decoded = base64.b64decode(psk, validate=True)
+    except ValueError:
+        raise ValueError("SECURITY_SCANNER_V4_PSK must be base64 encoded") from None
+    if len(decoded) < 16:
+        raise ValueError("SECURITY_SCANNER_V4_PSK must encode at least 16 random bytes")
+    config.update(SECURITY_SCANNER_V4_ENDPOINT=endpoint, SECURITY_SCANNER_V4_PSK=psk)
+    return config
 
 
 def build_config(env):
@@ -67,8 +110,7 @@ def build_config(env):
         "FEATURE_MAILING": False,
         "FEATURE_BUILD_SUPPORT": False,
         "FEATURE_REPO_MIRROR": False,
-        "FEATURE_SECURITY_SCANNER": False,
-        "FEATURE_SECURITY_NOTIFICATIONS": False,
+        **scanner_config(env),
         "FEATURE_STORAGE_REPLICATION": False,
         "FEATURE_UI_V2": True,
         "DEFAULT_TAG_EXPIRATION": "2w",

@@ -5,8 +5,9 @@ This branch is based on the official `v3.16.8` tag at commit
 It builds Quay 3.16.8 using the release's existing root Dockerfile and identifies
 the deployment as `v3.16.8-dokploy`. It
 runs one Quay instance, PostgreSQL 16 and Redis 7.4 with named volumes. It uses
-local image storage and is intended for testing on one server. Clair scanning,
-image builds, repository mirroring, public signup and anonymous access are disabled.
+local image storage and is intended for testing on one server. Clair scanning
+is optional; image builds, repository mirroring, public signup and anonymous
+access are disabled.
 
 ## Deploy
 
@@ -61,6 +62,52 @@ or Dokploy file mounts are required. The generated `config.yaml` is JSON, which
 is valid YAML, and is refreshed from the environment on each container start.
 Manage settings through these variables and the entrypoint rather than editing
 the generated file manually.
+
+## Connect an existing Clair v4 deployment
+
+The entrypoint reads these variables from Dokploy's **Environment** tab:
+
+```dotenv
+FEATURE_SECURITY_SCANNER=true
+SECURITY_SCANNER_V4_ENDPOINT=http://clair:6060
+SECURITY_SCANNER_V4_PSK=<existing-base64-PSK-from-Clair>
+FEATURE_SECURITY_NOTIFICATIONS=false
+```
+
+Replace the example endpoint with Clair's reachable HTTP API address and actual
+port. `clair` resolves only if that is its service name/network alias and the
+containers share a Docker network. Separate Dokploy deployments may need a
+shared network or a reachable HTTPS endpoint. Do not use Clair's introspection
+or metrics port. Quay 3.16.8 sends JWT issuer `quay`, so Clair must allow
+`auth.psk.iss: ["quay"]`. Use the same base64 PSK as `auth.psk.key`; the entrypoint
+checks its format but cannot verify that it matches the running Clair service.
+
+Keep the existing Quay database password and encryption keys. Redeploy Quay from
+this branch after saving the variables; merely restarting an older image does
+not install the updated entrypoint. Configuration is regenerated on every start,
+so changing only the generated `config.yaml` will not survive redeployment.
+
+Clair must also be able to reach Quay's public HTTPS hostname to download image
+layers with this LocalStorage setup, and its matcher/updaters must have access
+to vulnerability data. This Compose file connects to an existing Clair service;
+it does not create Clair or its database.
+
+Enable `FEATURE_SECURITY_NOTIFICATIONS=true` only when Clair's notifier webhook
+is configured to deliver to `https://<quay-hostname>/secscan/notification`, with a
+callback URL pointing to Clair's `/notifier/api/v1/notification` endpoint that
+Quay can reach. Notifications are optional for basic indexing and reports.
+
+Verify the runtime feature after redeployment (replace the hostname):
+
+```sh
+curl -fsS https://registry.example.com/config \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin).get("features", {}).get("SECURITY_SCANNER"))'
+```
+
+It must print `True`. Reload the Quay browser page and open **Tags**; the
+**Security** column should now appear. A feature flag or healthy Clair container
+alone does not prove scanning works: verify an image reaches `scanned` and has a
+package/vulnerability report. First-time vulnerability data imports may take time.
 
 ## Verify on the server
 
@@ -128,9 +175,9 @@ setup does not depend on that image tag.
 python -m unittest discover -s deploy/dokploy/test -v
 ```
 
-The seven standalone tests cover invalid inputs, special characters in database
-passwords, initialization defaults, persisted keys and safe configuration
-replacement. The Compose model was validated with the official Docker Compose
+The standalone tests cover invalid inputs, special characters in database
+passwords, initialization defaults, persisted keys, safe configuration
+replacement, and enabling Clair across redeployments. The Compose model was validated with the official Docker Compose
 v5.8.1 client, including rejection of missing required inputs. Docker/Podman
 engines were unavailable on the preparation workstation; image build, upstream
 online configuration validation, migrations and the push/pull checks above

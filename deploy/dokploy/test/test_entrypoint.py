@@ -1,5 +1,6 @@
 """Standalone deployment tests: python -m unittest discover -s deploy/dokploy/test -v."""
 
+import base64
 import importlib.util
 import json
 import os
@@ -30,6 +31,77 @@ class DeploymentConfigTest(unittest.TestCase):
         uri = urlsplit(config["DB_URI"])
         self.assertEqual(uri.hostname, "quay-db")
         self.assertEqual(unquote(uri.password), self.env["QUAY_DB_PASSWORD"])
+
+    def clair_env(self):
+        return {
+            **self.env,
+            "FEATURE_SECURITY_SCANNER": "true",
+            "SECURITY_SCANNER_V4_ENDPOINT": "http://clair:6060",
+            "SECURITY_SCANNER_V4_PSK": base64.b64encode(
+                b"QUAY_FIXTURE_ONLY-clair-shared-key"
+            ).decode("ascii"),
+        }
+
+    def test_scanner_disabled_by_default(self):
+        config = entrypoint.build_config(self.env)
+        self.assertFalse(config["FEATURE_SECURITY_SCANNER"])
+        self.assertFalse(config["FEATURE_SECURITY_NOTIFICATIONS"])
+        self.assertNotIn("SECURITY_SCANNER_V4_ENDPOINT", config)
+        self.assertNotIn("SECURITY_SCANNER_V4_PSK", config)
+
+    def test_clair_settings_survive_config_generation_and_redeploy(self):
+        env = self.clair_env()
+        env["FEATURE_SECURITY_NOTIFICATIONS"] = "true"
+        with tempfile.TemporaryDirectory() as directory:
+            # Reproduce updating the originally scanner-disabled deployment.
+            entrypoint.write_config(entrypoint.build_config(self.env), directory)
+            for _ in range(2):
+                entrypoint.write_config(entrypoint.build_config(env), directory)
+                stored = json.loads((Path(directory) / "config.yaml").read_text())
+                self.assertTrue(stored["FEATURE_SECURITY_SCANNER"])
+                self.assertTrue(stored["FEATURE_SECURITY_NOTIFICATIONS"])
+                self.assertEqual(
+                    stored["SECURITY_SCANNER_V4_ENDPOINT"], env["SECURITY_SCANNER_V4_ENDPOINT"]
+                )
+                self.assertEqual(stored["SECURITY_SCANNER_V4_PSK"], env["SECURITY_SCANNER_V4_PSK"])
+                self.assertEqual(
+                    stored["DATABASE_SECRET_KEY"], self.env["QUAY_DATABASE_SECRET_KEY"]
+                )
+
+    def test_enabled_scanner_rejects_missing_or_invalid_connection_settings(self):
+        invalid = {
+            "SECURITY_SCANNER_V4_ENDPOINT": [
+                "",
+                "clair:6060",
+                "ftp://clair",
+                "http://clair:bad",
+                "http://clair:0",
+                "http://user:password@clair",
+                "http://clair/api",
+                "http://clair?x=1",
+                "http://clair/#fragment",
+                "http://clair host",
+            ],
+            "SECURITY_SCANNER_V4_PSK": [
+                "",
+                "not-base64!",
+                base64.b64encode(b"short").decode("ascii"),
+            ],
+        }
+        for name, values in invalid.items():
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(ValueError):
+                        entrypoint.build_config({**self.clair_env(), name: value})
+
+    def test_scanner_flags_require_boolean_strings_and_notifications_require_scanner(self):
+        for name in ("FEATURE_SECURITY_SCANNER", "FEATURE_SECURITY_NOTIFICATIONS"):
+            for value in ("yes", "TRUE", ""):
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(ValueError):
+                        entrypoint.build_config({**self.env, name: value})
+        with self.assertRaises(ValueError):
+            entrypoint.build_config({**self.env, "FEATURE_SECURITY_NOTIFICATIONS": "true"})
 
     def test_tls_and_account_creation(self):
         config = entrypoint.build_config(self.env)
